@@ -5,7 +5,7 @@ import { WINDOWS_TITLEBAR_HEIGHT } from '../src/windows-layout.ts'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { IpcMainInvokeEvent } from 'electron'
 import { join } from 'node:path'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import type { MenuItemConstructorOptions, MessageBoxOptions } from 'electron'
 import { DESKTOP_IPC, type DesktopUpdateState } from '../src/ipc.ts'
@@ -382,7 +382,8 @@ vi.mock('../src/login-shell-environment.ts', async importOriginal => ({
   readDesktopLoginShellEnvironment: harness.loginShell,
 }))
 vi.mock('../src/runtime-tree.ts', () => ({ readDesktopRuntime: () => ({ release: { version: '1.0.0' } }) }))
-vi.mock('../src/paths.ts', () => ({ resolveDesktopPaths: () => ({ profile: 'desktop-test-profile' }) }))
+vi.mock('../src/paths.ts', () => ({ resolveDesktopPaths: () => ({ profile: 'desktop-test-profile',
+  credentials: join(harness.app.getPath('userData'), '.credentials.yaml') }) }))
 vi.mock('../src/project-manager.ts', () => ({
   DesktopProjectManager: class {
     readonly applyRelease = harness.applyRelease
@@ -1250,6 +1251,80 @@ describe('desktop main startup', () => {
       expect(() => handler({ sender, senderFrame: sender.mainFrame })).toThrow('unowned renderer')
       sender.mainFrame.url = original
     }
+  })
+
+  describe.skipIf(process.platform === 'win32')('credentials permissions', () => {
+    function createCredentials(): string {
+      vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+      const path = join(harness.app.getPath('userData'), '.credentials.yaml')
+      writeFileSync(path, 'version: 1')
+      chmodSync(path, 0o644)
+      return path
+    }
+
+    it('leaves an owner-only read-only file alone', async () => {
+      const path = createCredentials()
+      chmodSync(path, 0o400)
+      await import('../src/main.ts')
+      await harness.preparing.promise
+      expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
+      expect(statSync(path).mode & 0o777).toBe(0o400)
+    })
+
+    it('does not offer to change permissions on a shared inode', async () => {
+      const path = createCredentials()
+      linkSync(path, `${path}.link`)
+      await import('../src/main.ts')
+      await harness.quitCompleted.promise
+      expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
+      expect(harness.dialog.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+        message: en.credentialPermissionsFailed, detail: path,
+      }))
+      expect(statSync(path).mode & 0o777).toBe(0o644)
+    })
+
+    it('restricts access before preparing the Host only after confirmation', async () => {
+      const path = createCredentials()
+      harness.dialog.showMessageBox.mockImplementationOnce(async () => {
+        expect(statSync(path).mode & 0o777).toBe(0o644)
+        expect(harness.windows).toHaveLength(0)
+        return { response: 0 }
+      })
+      await import('../src/main.ts')
+      await harness.preparing.promise
+      expect(harness.dialog.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+        message: en.credentialPermissions, detail: path, cancelId: 1,
+      }))
+      expect(statSync(path).mode & 0o777).toBe(0o600)
+      expect(readFileSync(path, 'utf8')).toBe('version: 1')
+    })
+
+    it('quits without changing permissions when dismissed', async () => {
+      const path = createCredentials()
+      await import('../src/main.ts')
+      await harness.quitCompleted.promise
+      expect(statSync(path).mode & 0o777).toBe(0o644)
+      expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
+      expect(harness.hosts).toHaveLength(0)
+    })
+
+    it('reports a replacement during confirmation without changing either file', async () => {
+      const path = createCredentials()
+      harness.dialog.showMessageBox.mockImplementationOnce(async () => {
+        renameSync(path, `${path}.old`)
+        writeFileSync(path, 'replacement')
+        chmodSync(path, 0o644)
+        return { response: 0 }
+      })
+      await import('../src/main.ts')
+      await harness.quitCompleted.promise
+      expect(harness.dialog.showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({
+        message: en.credentialPermissionsFailed, detail: path,
+      }))
+      expect(statSync(path).mode & 0o777).toBe(0o644)
+      expect(statSync(`${path}.old`).mode & 0o777).toBe(0o644)
+      expect(harness.hosts).toHaveLength(0)
+    })
   })
 
   it.each(['darwin', 'win32', 'linux'] as const)('limits native titlebar styling to macOS on %s', async (platform) => {
